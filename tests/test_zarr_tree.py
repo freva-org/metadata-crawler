@@ -86,3 +86,14 @@ def test_variables_placeholder_in_globals(placeholder: str) -> None:
 
     out = DataSpecs(globals={"variable": placeholder}).extract_from_data(_level(12))
     assert out["variable"] == ["pr"]
+
+
+@pytest.mark.parametrize("key", ["coord", "coords"])
+def test_range_stat_accepts_coord_and_coords(key: str) -> None:
+    """``coord`` (docs, nextgems dialect) and ``coords`` (model) both work."""
+    from metadata_crawler.api.config import DataSpecs
+
+    specs = DataSpecs(stats={"time": {"stat": "range", key: "time"}})
+    out = specs.extract_from_data(_level(12))
+    assert out["time"][0] == np.datetime64("1970-01-01T00")
+    assert out["time"][1] == np.datetime64("1970-01-01T02")

@@ -199,9 +199,15 @@ class StatRule(BaseModel):
     stat: Literal["min", "max", "minmax", "range", "bbox", "timedelta"]
     var: Optional[str] = None  # for numeric stats on a single var
     coords: Optional[Union[List[str], str]] = None  # for time range, etc.
+    coord: Optional[str] = None  # alias of ``coords`` (as in the docs)
     lat: Optional[str] = None  # convenience keys for bbox
     lon: Optional[str] = None
     default: Any = None
+
+    def model_post_init(self, __context: Any = None) -> None:
+        """Accept ``coord`` as an alias of ``coords``."""
+        if self.coords is None and self.coord is not None:
+            self.coords = self.coord
 
 
 class ConfigMerger(Generic[DocT]):
