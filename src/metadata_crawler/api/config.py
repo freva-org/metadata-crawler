@@ -49,7 +49,7 @@ from ..utils import (
 )
 from ..utils.cftime_utils import infer_cmor_like_time_frequency
 from .mixin import TemplateMixin
-from .storage_backend import Metadata, MetadataType
+from .storage_backend import Metadata, MetadataType, split_zarr_path
 
 DocT = TypeVar("DocT", tomlkit.TOMLDocument, Dict[str, Any])
 DATE_PART = r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2}(?:T[0-9]+)?)?)?"
@@ -701,9 +701,16 @@ class DRSConfig(BaseModel, TemplateMixin):
         root_path = strip_protocol(
             self.datasets[standard].backend.path(self.datasets[standard].root_path)
         )
+        store = split_zarr_path(path)
+        group = ""
+        if store:  # path specs describe the store; the group is extra
+            path, group = store
         _path = strip_protocol(self.datasets[standard].backend.path(path))
         rel_path = _path.with_suffix("").relative_to(root_path)
-        return self.dialect[drs_type].path_specs.get_metadata_from_path(rel_path)
+        data = self.dialect[drs_type].path_specs.get_metadata_from_path(rel_path)
+        if group:
+            data.setdefault("zarr_group", group)
+        return data
 
     @classmethod
     def load(
@@ -805,7 +812,9 @@ class DRSConfig(BaseModel, TemplateMixin):
         mget = inp.metadata.get
         defs_get = defs.get
         path = inp.path
-        fmt = path.rsplit(".", 1)[1] if "." in path else ""
+        store = split_zarr_path(path)
+        name = store[0] if store else path
+        fmt = name.rsplit(".", 1)[1] if "." in name else ""
 
         precomputed: Dict[str, Any] = {
             "path": path,

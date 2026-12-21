@@ -9,7 +9,7 @@ from urllib.parse import quote, unquote
 import fsspec
 from s3fs import S3FileSystem
 
-from ..api.storage_backend import MetadataType, PathTemplate
+from ..api.storage_backend import MetadataType, PathTemplate, split_zarr_path
 from ..logger import logger
 
 
@@ -90,6 +90,14 @@ class S3Path(PathTemplate):
         key = quote(obj, safe="/")
         return f"{self._endpoint}/{bucket}/{key}"
 
+    async def read_bytes(self, path: str) -> Optional[bytes]:
+        """Read a small object (e.g. zarr metadata); None if it does not exist."""
+        client = await self._get_client()
+        try:
+            return cast(bytes, await client._cat_file(self._norm(path)))
+        except FileNotFoundError:
+            return None
+
     async def is_file(self, path: Union[str, pathlib.Path]) -> bool:
         """Check if a given path is a file object on the storage system."""
         client = await self._get_client()
@@ -140,9 +148,13 @@ class S3Path(PathTemplate):
             base = rel.rpartition("/")[-1]
             return any(fnmatch(rel, p) or fnmatch(base, p) for p in patterns)
 
-        # A directory-like store (``*.zarr``) *is* the dataset - never descend
-        # into it.  This mirrors the posix/rust backend, which short-circuits
-        # on ``is_file || is_zarr`` before starting to walk.
+        # A zarr store is never walked by listing (that would list every
+        # chunk): its datasets, one per group that holds arrays, come from the
+        # store's metadata.  A flat store is a single dataset, as before.
+        if split_zarr_path(root):
+            async for entry in self.zarr_entries(root):
+                yield MetadataType(path=await self._access_uri(f"/{entry}"), metadata={})
+            return
         if root.lower().endswith(suffixes) or await self.is_file(root):
             yield MetadataType(path=await self._access_uri(f"/{root}"), metadata={})
             return
@@ -155,11 +167,12 @@ class S3Path(PathTemplate):
                 if not name or name == current:
                     continue
                 if name.lower().endswith(suffixes):
-                    if _matches(name):
-                        yield MetadataType(
-                            path=await self._access_uri(f"/{name}"), metadata={}
-                        )
-                    continue  # prune: never walk inside a data store
+                    if _matches(name):  # patterns apply to the store name
+                        async for item in self.zarr_entries(name):
+                            yield MetadataType(
+                                path=await self._access_uri(f"/{item}"), metadata={}
+                            )
+                    continue  # prune: never list inside a data store
                 if entry.get("type", "") == "directory":
                     stack.append(name)
 

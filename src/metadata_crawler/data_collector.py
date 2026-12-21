@@ -22,7 +22,7 @@ from typing import (
 
 from .api.config import CrawlerSettings, DRSConfig
 from .api.metadata_stores import CatalogueWriter
-from .api.storage_backend import PathTemplate
+from .api.storage_backend import PathTemplate, split_zarr_path
 from .api.stores import IndexName
 from .logger import logger
 from .utils import (
@@ -196,6 +196,8 @@ class DataCollector:
             return
         store = self.config.datasets[drs_type].backend
         suffix = "." + inp_dir.rpartition(".")[-1]
+        # a zarr store or a group inside one: the backend expands it
+        in_zarr = split_zarr_path(inp_dir) is not None
         try:
             is_file = await store.is_file(inp_dir)
             iterable = await store.is_dir(inp_dir)
@@ -203,11 +205,11 @@ class DataCollector:
             logger.error("Error checking file %s", error)
             return
 
-        iterable = False if suffix == ".zarr" else iterable
+        iterable = False if in_zarr else iterable
         op: Optional[Callable[..., Coroutine[Any, Any, None]]] = None
         if is_file and suffix in self.config.suffixes:
             op = self._ingest_dir
-        elif pos <= 0 or suffix == ".zarr":
+        elif pos <= 0 or in_zarr:
             op = self._ingest_dir
 
         if op is not None:

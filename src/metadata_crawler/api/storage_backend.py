@@ -1,9 +1,13 @@
 """API for adding new storage backends via :py:class:`BasePath`."""
 
 import abc
+import asyncio
+import json
 import os
 import pathlib
+import re
 import threading
+from collections import deque
 from getpass import getuser
 from typing import (
     Any,
@@ -12,6 +16,8 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
+    Tuple,
     TypedDict,
     Union,
     cast,
@@ -21,7 +27,84 @@ import h5netcdf
 import xarray as xr
 from pydantic import BaseModel, Field
 
+from ..logger import logger
 from .mixin import LookupMixin, PathMixin, TemplateMixin
+
+_ZARR_STORE = re.compile(r"\.zarr?(?=/|$)", re.IGNORECASE)
+
+MAX_ZARR_NODES = 100_000
+"""Upper bound of groups visited when walking a store without consolidated metadata."""
+
+
+def split_zarr_path(path: Union[str, pathlib.Path]) -> Optional[Tuple[str, str]]:
+    """Split a path at or below a zarr store into (store, group).
+
+    Parameters
+    ^^^^^^^^^^
+    path:
+        Any path, e.g. ``/data/x.zarr/30min/level_10`` or ``s3://b/x.zarr``.
+
+    Returns
+    ^^^^^^^
+    tuple[str, str] or None:
+        The store path (ending in ``.zarr``/``.zar``) and the group path inside
+        it (``""`` for the store root), or None if the path is not inside a
+        zarr store.
+
+    Examples
+    ^^^^^^^^
+    >>> split_zarr_path("/data/x.zarr/30min/level_10")
+    ('/data/x.zarr', '30min/level_10')
+    >>> split_zarr_path("/data/x.zarr")
+    ('/data/x.zarr', '')
+    >>> split_zarr_path("/data/x.nc") is None
+    True
+    """
+    path = str(path)
+    match = _ZARR_STORE.search(path)
+    if match is None:
+        return None
+    return path[: match.end()], path[match.end() :].strip("/")
+
+
+def _join(*parts: str) -> str:
+    return "/".join(p.strip("/") for p in parts if p.strip("/"))
+
+
+def _parent(key: str) -> str:
+    return key.rpartition("/")[0]
+
+
+def _array_groups_v3(node: Dict[str, Any], prefix: str = "") -> Optional[Set[str]]:
+    """Groups holding arrays, from zarr v3 consolidated metadata.
+
+    Keys can be flat (``a/b/var``) or nested (a group entry with its own
+    ``consolidated_metadata``). Returns None if *node* has no consolidated
+    metadata.
+    """
+    if node.get("node_type") == "array":
+        return {prefix}
+    consolidated = node.get("consolidated_metadata") or {}
+    children = consolidated.get("metadata")
+    if not isinstance(children, dict):
+        return None
+    groups: Set[str] = set()
+    for key, child in children.items():
+        if not isinstance(child, dict):
+            continue
+        full = _join(prefix, key)
+        if child.get("node_type") == "array":
+            groups.add(_parent(full))
+        elif child.get("consolidated_metadata"):
+            groups |= _array_groups_v3(child, full) or set()
+    return groups
+
+
+def _array_groups_v2(zmetadata: Dict[str, Any]) -> Set[str]:
+    """Groups holding arrays, from zarr v2 consolidated metadata (.zmetadata)."""
+    keys = (zmetadata.get("metadata") or {}).keys()
+    arrays = [k[: -len(".zarray")].rstrip("/") for k in keys if k.split("/")[-1] == ".zarray"]
+    return {_parent(a) for a in arrays}
 
 
 class MetadataType(TypedDict):
@@ -97,6 +180,147 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
     async def close(self) -> None:
         """Close any open sessions."""
 
+    async def read_bytes(self, path: str) -> Optional[bytes]:
+        """Read a small object (e.g. zarr metadata) from the storage system.
+
+        Parameters
+        ^^^^^^^^^^
+        path:
+            Path of the object, in the form ``rglob`` works with.
+
+        Returns
+        ^^^^^^^
+        bytes or None:
+            The content, or None if the object does not exist.
+        """
+        fs, fs_path = self.get_fs_and_path(self.uri(path))
+        try:
+            return cast(bytes, await asyncio.to_thread(fs.cat_file, fs_path))
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            return None
+
+    async def _read_zarr_json(self, path: str) -> Optional[Dict[str, Any]]:
+        content = await self.read_bytes(path)
+        if content is None:
+            return None
+        return cast(Dict[str, Any], json.loads(content))
+
+    async def _zarr_node_type(self, path: str) -> Optional[str]:
+        """``array``, ``group`` or None (no zarr node) for a v3 or v2 node."""
+        meta = await self._read_zarr_json(f"{path}/zarr.json")
+        if meta is not None:
+            return cast(Optional[str], meta.get("node_type"))
+        if await self.read_bytes(f"{path}/.zarray") is not None:
+            return "array"
+        if await self.read_bytes(f"{path}/.zgroup") is not None:
+            return "group"
+        return None
+
+    async def _walk_zarr_groups(self, store: str, start: str = "") -> Set[str]:
+        """Groups holding arrays, found by walking the group tree.
+
+        For stores without consolidated metadata. Lists only group prefixes
+        and reads one metadata object per child; it never lists the inside of
+        an array (where the chunks are).
+        """
+        groups: Set[str] = set()
+        queue = deque([start])
+        visited = 0
+        while queue and visited < MAX_ZARR_NODES:
+            group = queue.popleft()
+            visited += 1
+            group_path = f"{store}/{group}" if group else store
+            names = set()
+            async for entry in self.iterdir(group_path):
+                name = str(entry).rstrip("/").rpartition("/")[-1]
+                if name and str(entry).rstrip("/") != group_path.rstrip("/"):
+                    names.add(name)
+            for name in sorted(names):
+                child = _join(group, name)
+                kind = await self._zarr_node_type(f"{store}/{child}")
+                if kind == "array":
+                    groups.add(group)
+                elif kind == "group":
+                    queue.append(child)
+        if queue:
+            logger.warning(
+                "Stopped walking %s after %d groups: some may be missing",
+                store,
+                MAX_ZARR_NODES,
+            )
+        return groups
+
+    async def zarr_groups(self, store: str, start: str = "") -> Optional[List[str]]:
+        """Groups of a zarr store that hold arrays (each one is a dataset).
+
+        Reads the consolidated metadata of the store root (zarr v3
+        ``zarr.json``, else zarr v2 ``.zmetadata``); without it, walks the
+        group tree. ``""`` stands for the store root (a flat store).
+
+        Parameters
+        ^^^^^^^^^^
+        store:
+            Path of the store (ending in ``.zarr``).
+        start:
+            Only return groups at or below this group path.
+
+        Returns
+        ^^^^^^^
+        list[str] or None:
+            Sorted group paths relative to the store, or None if the store
+            has no readable zarr metadata.
+        """
+        groups: Optional[Set[str]] = None
+        root = await self._read_zarr_json(f"{store}/zarr.json")
+        if root is not None:
+            groups = _array_groups_v3(root)
+            if groups is None:
+                groups = await self._walk_zarr_groups(store, start)
+        else:
+            zmeta = await self._read_zarr_json(f"{store}/.zmetadata")
+            if zmeta is not None:
+                groups = _array_groups_v2(zmeta)
+            elif await self._zarr_node_type(store) is not None:
+                groups = await self._walk_zarr_groups(store, start)
+        if groups is None:
+            return None
+        if start:
+            groups = {g for g in groups if g == start or g.startswith(start + "/")}
+        return sorted(groups)
+
+    async def zarr_entries(self, path: str) -> AsyncIterator[str]:
+        """Expand a path at or below a zarr store into one path per dataset.
+
+        A flat store yields the store path itself (as before); a datatree
+        (groups with arrays below the root) yields ``<store>/<group>`` for
+        every group that holds arrays. If the metadata cannot be read or no
+        group holds arrays, the path is yielded as given.
+
+        Parameters
+        ^^^^^^^^^^
+        path:
+            A store path or a group path inside a store.
+
+        Yields
+        ^^^^^^
+        str: Paths of the array-bearing groups.
+        """
+        split = split_zarr_path(path)
+        if split is None:
+            yield path
+            return
+        store, start = split
+        try:
+            groups = await self.zarr_groups(store, start)
+        except Exception as error:
+            logger.debug("Could not read zarr metadata of %s: %s", store, error)
+            groups = None
+        if not groups:
+            yield path
+            return
+        for group in groups:
+            yield f"{store}/{group}" if group else store
+
     def open_dataset(
         self, path: str, **read_kws: Any
     ) -> Union[xr.Dataset, h5netcdf.core.File]:
@@ -130,6 +354,8 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
                 "zarr": "zarr",
                 "zar": "zarr",
             }
+            if split_zarr_path(file_name):
+                return "zarr"
             suffix = file_name.rpartition(".")[-1]
             return engines.get(suffix, "")
 

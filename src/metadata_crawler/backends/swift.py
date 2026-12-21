@@ -11,7 +11,7 @@ from urllib.parse import SplitResult, urljoin, urlsplit, urlunparse
 import aiohttp
 import fsspec
 
-from ..api.storage_backend import MetadataType, PathTemplate
+from ..api.storage_backend import MetadataType, PathTemplate, split_zarr_path
 
 
 def _basename(key: str) -> str:
@@ -160,6 +160,22 @@ class SwiftPath(PathTemplate):
             return {}
         return {"X-Auth-Token": self.os_auth_token}
 
+    async def read_bytes(self, path: str) -> Optional[bytes]:
+        """Read a small object (e.g. zarr metadata); None if it does not exist."""
+        url = self.path(path)
+        async with aiohttp.ClientSession() as session:
+            for _ in range(2):
+                async with session.get(url, headers=self.headers) as res:
+                    if res.status == 401 and not self._anon:
+                        await self.logon()
+                        continue
+                    if res.status == 404:
+                        return None
+                    if res.status >= 300:
+                        raise RuntimeError(f"Failed to read {url}: {res.status}")
+                    return await res.read()
+        return None
+
     async def is_file(self, path: Union[str, pathlib.Path]) -> bool:
         """Check if a given path is a file object on the storage system."""
         try:
@@ -193,6 +209,11 @@ class SwiftPath(PathTemplate):
         glob_pattern: str = "*",
     ) -> AsyncIterator[MetadataType]:
         """Search recursively for files matching a glob_pattern."""
+        if split_zarr_path(str(path)):
+            # a store or a group inside one: datasets from the store metadata
+            async for entry in self.zarr_entries(str(path).rstrip("/")):
+                yield MetadataType(path=self.path(entry), metadata={})
+            return
         delimiter: Optional[str] = None
         if await self.is_dir(path):
             delimiter = "/"
@@ -204,9 +225,8 @@ class SwiftPath(PathTemplate):
             if dir_name:
                 # if it's an actual object named foo.zarr, treat as zarr store
                 if self._is_zarr_like_match(dir_name, glob_pattern):
-                    yield MetadataType(
-                        path=self.path(dir_name.rstrip("/")), metadata={}
-                    )
+                    async for entry in self.zarr_entries(dir_name.rstrip("/")):
+                        yield MetadataType(path=self.path(entry), metadata={})
                 else:
                     async for md in self.rglob(dir_name, glob_pattern):
                         yield md
