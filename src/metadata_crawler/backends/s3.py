@@ -153,7 +153,9 @@ class S3Path(PathTemplate):
         # store's metadata.  A flat store is a single dataset, as before.
         if split_zarr_path(root):
             async for entry in self.zarr_entries(root):
-                yield MetadataType(path=await self._access_uri(f"/{entry}"), metadata={})
+                yield MetadataType(
+                    path=await self._access_uri(f"/{entry}"), metadata={}
+                )
             return
         if root.lower().endswith(suffixes) or await self.is_file(root):
             yield MetadataType(path=await self._access_uri(f"/{root}"), metadata={})

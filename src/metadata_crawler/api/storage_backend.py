@@ -76,7 +76,7 @@ def _parent(key: str) -> str:
 
 
 def _array_groups_v3(node: Dict[str, Any], prefix: str = "") -> Optional[Set[str]]:
-    """Groups holding arrays, from zarr v3 consolidated metadata.
+    """Get the groups holding arrays, from zarr v3 consolidated metadata.
 
     Keys can be flat (``a/b/var``) or nested (a group entry with its own
     ``consolidated_metadata``). Returns None if *node* has no consolidated
@@ -101,9 +101,11 @@ def _array_groups_v3(node: Dict[str, Any], prefix: str = "") -> Optional[Set[str
 
 
 def _array_groups_v2(zmetadata: Dict[str, Any]) -> Set[str]:
-    """Groups holding arrays, from zarr v2 consolidated metadata (.zmetadata)."""
+    """Get the groups holding arrays, from zarr v2 consolidated metadata."""
     keys = (zmetadata.get("metadata") or {}).keys()
-    arrays = [k[: -len(".zarray")].rstrip("/") for k in keys if k.split("/")[-1] == ".zarray"]
+    arrays = [
+        k[: -len(".zarray")].rstrip("/") for k in keys if k.split("/")[-1] == ".zarray"
+    ]
     return {_parent(a) for a in arrays}
 
 
@@ -217,7 +219,7 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
         return None
 
     async def _walk_zarr_groups(self, store: str, start: str = "") -> Set[str]:
-        """Groups holding arrays, found by walking the group tree.
+        """Get the groups holding arrays, found by walking the group tree.
 
         For stores without consolidated metadata. Lists only group prefixes
         and reads one metadata object per child; it never lists the inside of
@@ -251,7 +253,7 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
         return groups
 
     async def zarr_groups(self, store: str, start: str = "") -> Optional[List[str]]:
-        """Groups of a zarr store that hold arrays (each one is a dataset).
+        """Get the groups of a zarr store that hold arrays (each one is a dataset).
 
         Reads the consolidated metadata of the store root (zarr v3
         ``zarr.json``, else zarr v2 ``.zmetadata``); without it, walks the

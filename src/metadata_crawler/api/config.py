@@ -397,7 +397,7 @@ class DataSpecs(BaseModel):
 
         def get_val(rule: VarAttrRule, vnames: Union[str, List[str]]) -> List[Any]:
             if isinstance(vnames, str):
-                vnames = [dv for dv in data_vars if fnmatch(dv, vnames)]
+                vnames = [dv for dv in map(str, data_vars) if fnmatch(dv, vnames)]
             attr_list: List[Any] = []
             for vname in vnames:
                 default = (rule.default or "").replace("__name__", vname) or vname

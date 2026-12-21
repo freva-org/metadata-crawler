@@ -69,7 +69,9 @@ class SwiftPath(PathTemplate):
         if not self._os_storage_url:
             raise RuntimeError("os_storage_url must be set")
         storage_url = self._os_storage_url.removesuffix(self._container)
-        self._url_split = urlsplit(urljoin(storage_url, self._container))
+        self._url_split = cast(
+            SplitResult, urlsplit(urljoin(storage_url, self._container))
+        )
         return self._url_split
 
     @property
