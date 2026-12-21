@@ -77,3 +77,12 @@ def test_split_zarr_path() -> None:
     assert split_zarr_path("/d/X.ZARR/") == ("/d/X.ZARR", "")
     assert split_zarr_path("/d/x.zarray") is None
     assert split_zarr_path("/d/x.nc") is None
+
+
+@pytest.mark.parametrize("placeholder", ["__variable__", "__variables__"])
+def test_variables_placeholder_in_globals(placeholder: str) -> None:
+    """Both spellings (the docs use both) list the data variables only."""
+    from metadata_crawler.api.config import DataSpecs
+
+    out = DataSpecs(globals={"variable": placeholder}).extract_from_data(_level(12))
+    assert out["variable"] == ["pr"]

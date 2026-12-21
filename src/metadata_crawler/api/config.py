@@ -379,8 +379,8 @@ class DataSpecs(BaseModel):
         self, dset: "xarray.Dataset", out: Dict[str, Any]
     ) -> None:
         for facet, attr in self.globals.items():
-            if attr == "__variable__":
-                out[facet] = list(getattr(dset, "data_vara", dset.variables))
+            if attr in ("__variable__", "__variables__"):
+                out[facet] = list(getattr(dset, "data_vars", dset.variables))
             else:
                 out[facet] = dset.attrs.get(attr)
 
