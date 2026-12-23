@@ -171,3 +171,156 @@ def test_crawl_latest_by_version_in_name(tmp_path: Path) -> None:
     }
     assert sorted(r["version"] for r in rows["files"]) == ["wp1", "wp10", "wp2"]
     assert [r["version"] for r in rows["latest"]] == ["wp10"]
+
+
+def test_array_groups_v3_edge_cases() -> None:
+    from metadata_crawler.api.storage_backend import _array_groups_v3
+
+    assert _array_groups_v3({"node_type": "array"}, "a/b") == {"a/b"}
+    node = {
+        "consolidated_metadata": {
+            "metadata": {"junk": 1, "g/v": {"node_type": "array"}}
+        }
+    }
+    assert _array_groups_v3(node) == {"g"}
+
+
+def _plain_v3_store(path: Path) -> Path:
+    """A zarr v3 store without consolidated metadata: a/v and a/b/w."""
+    import zarr
+
+    root = zarr.open_group(path, mode="w", zarr_format=3)
+    group = root.create_group("a")
+    group.create_array("v", shape=(2,), dtype="f4")
+    group.create_group("b").create_array("w", shape=(2,), dtype="f4")
+    return path
+
+
+async def test_walk_without_consolidated_v3(tmp_path: Path) -> None:
+    store = _plain_v3_store(tmp_path / "plain.zarr")
+    assert await PosixPath().zarr_groups(str(store)) == ["a", "a/b"]
+
+
+async def test_walk_v2_without_consolidated(tmp_path: Path) -> None:
+    store = tmp_path / "v2.zarr"
+    xr.DataTree.from_dict({"/": xr.Dataset(), "/g/level_00": _level(12)}).to_zarr(
+        store, zarr_format=2, consolidated=False
+    )
+    assert not (store / ".zmetadata").exists()
+    assert await PosixPath().zarr_groups(str(store)) == ["g/level_00"]
+
+
+async def test_walk_stops_at_node_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from metadata_crawler.api import storage_backend
+
+    store = _plain_v3_store(tmp_path / "plain.zarr")
+    monkeypatch.setattr(storage_backend, "MAX_ZARR_NODES", 1)
+    assert await PosixPath().zarr_groups(str(store)) == []
+
+
+async def test_base_read_bytes(tmp_path: Path) -> None:
+    from metadata_crawler.api.storage_backend import PathTemplate
+
+    (tmp_path / "x.json").write_bytes(b"{}")
+    backend = PosixPath()
+    assert await PathTemplate.read_bytes(backend, str(tmp_path / "x.json")) == b"{}"
+    assert await PathTemplate.read_bytes(backend, str(tmp_path / "no.json")) is None
+
+
+def test_metadata_from_path_of_zarr_group(tree: Path) -> None:
+    from metadata_crawler.api.config import DRSConfig
+
+    config = DRSConfig.load(
+        {
+            "obs": {
+                "root_path": str(tree.parent),
+                "drs_format": "plain",
+                "fs_type": "posix",
+            },
+            "drs_settings": {"dialect": {"plain": {"sources": ["data"]}}},
+        }
+    )
+    data = config._metadata_from_path(f"{tree}/30min/level_00", "obs")
+    assert data["zarr_group"] == "30min/level_00"
+
+
+class _Response:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    async def __aenter__(self) -> "_Response":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    async def read(self) -> bytes:
+        return b"content"
+
+
+class _Session:
+    """Fake aiohttp session answering with the given statuses in turn."""
+
+    def __init__(self, statuses: List[int]) -> None:
+        self.statuses = statuses
+
+    async def __aenter__(self) -> "_Session":
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+    def get(self, url: str, headers: object = None) -> _Response:
+        return _Response(self.statuses.pop(0))
+
+
+@pytest.mark.parametrize(
+    "statuses, result",
+    [([200], b"content"), ([404], None), ([401, 200], b"content"), ([401, 401], None)],
+)
+async def test_swift_read_bytes(
+    monkeypatch: pytest.MonkeyPatch, statuses: List[int], result: object
+) -> None:
+    from metadata_crawler.backends import swift
+
+    backend = swift.SwiftPath(
+        os_storage_url="http://swift/v1/AUTH_test/cont", os_password="pw"
+    )
+    logons: List[bool] = []
+
+    async def logon() -> None:
+        logons.append(True)
+
+    expected_logons = statuses.count(401)
+    monkeypatch.setattr(backend, "logon", logon)
+    monkeypatch.setattr(swift.aiohttp, "ClientSession", lambda: _Session(statuses))
+    assert await backend.read_bytes("cont/x.zarr/zarr.json") == result
+    assert len(logons) == expected_logons
+
+
+async def test_swift_read_bytes_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from metadata_crawler.backends import swift
+
+    backend = swift.SwiftPath(os_storage_url="http://swift/v1/AUTH_test/cont")
+    monkeypatch.setattr(swift.aiohttp, "ClientSession", lambda: _Session([500]))
+    with pytest.raises(RuntimeError):
+        await backend.read_bytes("cont/x.zarr/zarr.json")
+
+
+async def test_swift_rglob_expands_zarr(monkeypatch: pytest.MonkeyPatch) -> None:
+    from metadata_crawler.backends.swift import SwiftPath
+
+    backend = SwiftPath(os_storage_url="http://swift/v1/AUTH_test/cont")
+
+    async def entries(path: str):  # type: ignore[no-untyped-def]
+        for group in ("1hr/level_00", "1hr/level_01"):
+            yield f"{path}/{group}"
+
+    monkeypatch.setattr(backend, "zarr_entries", entries)
+    found = [m["path"] async for m in backend.rglob("cont/x.zarr/")]
+    assert [f.rpartition("x.zarr/")[-1] for f in found] == [
+        "1hr/level_00",
+        "1hr/level_01",
+    ]
