@@ -20,10 +20,6 @@ jobs:
             target: x86_64
             manylinux: auto
 
-          - os: macos-14
-            target: aarch64-apple-darwin
-            manylinux: off
-
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             manylinux: off

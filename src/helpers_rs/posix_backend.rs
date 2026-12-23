@@ -206,10 +206,26 @@ pub fn rglob(
                 return out;
             }
 
-            for entry in WalkDir::new(p).into_iter().flatten() {
+            let mut walker = WalkDir::new(p).into_iter();
+            while let Some(next) = walker.next() {
+                let entry = match next {
+                    Ok(entry) => entry,
+                    Err(_) => continue,
+                };
                 let entry_path = entry.path();
 
-                if !entry_path.is_file() {
+                // A zarr store below the root is a dataset (a directory): emit
+                // it like a file and never walk its chunks.
+                let is_zarr_dir = entry.depth() > 0
+                    && entry.file_type().is_dir()
+                    && entry_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|ext| ext.eq_ignore_ascii_case("zarr"))
+                        .unwrap_or(false);
+                if is_zarr_dir {
+                    walker.skip_current_dir();
+                } else if !entry_path.is_file() {
                     continue;
                 }
 

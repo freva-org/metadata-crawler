@@ -34,6 +34,31 @@ This mechanism makes it easy to support DRS naming conventions like:
         /table_id/variable_id/grid_label/version/\
         variable_id_table_id_source_id_experiment_id_member_id_grid_label_time.nc
 
+Versions
+^^^^^^^^
+
+Only the latest version of a dataset goes to the ``latest`` index; every
+version goes to ``all``. Versions are found in one of two ways:
+
+* **Version directory.** ``version`` is one of the ``dir_parts``. The crawler
+  descends to that level and treats the highest directory name as the
+  latest. Names are compared with numbers by value (``v10`` after ``v9``).
+
+* **Version in the entry name** (``version_pattern``). A regular expression
+  with a ``version`` group, matched against the names of the entries
+  directly below the crawled directory. Entries whose names differ only in
+  the version are versions of one dataset; the one with the highest version
+  is the latest. Entries without a match are always latest. Point
+  ``root_path`` at the directory that holds the versions.
+
+.. admonition:: TOML CONFIG
+
+  .. code-block:: toml
+
+     # ceres/ceres-ed4b-wp1.zarr, ceres/ceres-ed4b-wp2.zarr: only wp2 is latest
+     [drs_settings.dialect.waterpark.path_specs]
+     version_pattern = '-(?P<version>wp\d+)\.zarr$'
+
 .. _data_specs:
 
 Data specs (data_specs)

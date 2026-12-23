@@ -18,7 +18,12 @@ import fsspec
 import intake
 import pandas as pd
 
-from ..api.storage_backend import Metadata, MetadataType, PathTemplate
+from ..api.storage_backend import (
+    Metadata,
+    MetadataType,
+    PathTemplate,
+    split_zarr_path,
+)
 from ..logger import logger
 
 
@@ -162,8 +167,10 @@ class IntakePath(PathTemplate):
             func = self._walk_yaml_catalogue
 
         async for md in func(cat):
-            if "." + md["path"].rpartition(".")[-1] in self.suffixes and fnmatch(
-                md["path"], glob_pattern
+            store = split_zarr_path(md["path"])
+            name = store[0] if store else md["path"]
+            if "." + name.rpartition(".")[-1] in self.suffixes and fnmatch(
+                name, glob_pattern
             ):
                 yield md
 

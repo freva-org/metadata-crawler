@@ -4,6 +4,7 @@ import difflib
 import multiprocessing as mp
 import multiprocessing.context as mctx
 import os
+import re
 import time
 from datetime import datetime, timedelta
 from importlib.metadata import entry_points
@@ -484,3 +485,37 @@ def print_performance(
                 # Print one clean line; journald/Cockpit will show one entry
                 print(_build_msg(perf, disc, qsz, idx, markup=False), flush=True)
                 next_log = now + log_interval
+
+
+def version_sort_key(name: str) -> Tuple[Any, ...]:
+    """Sort key that orders numbers in *name* by value (``v9`` < ``v10``)."""
+    return tuple(
+        (1, int(part), "") if part.isdigit() else (0, 0, part)
+        for part in re.split(r"(\d+)", name)
+        if part
+    )
+
+
+def latest_by_version(paths: Iterable[str], pattern: str) -> Set[str]:
+    """Paths that are the latest version of their kind.
+
+    The version is the ``version`` group of *pattern* (a regex) in the last path
+    element; paths that differ only in the version are one kind, of which the
+    highest version (see :func:`version_sort_key`) is the latest. Paths without
+    a match are their own kind and always latest.
+    """
+    regex = re.compile(pattern)
+    best: Dict[str, Tuple[Tuple[Any, ...], str]] = {}
+    out: Set[str] = set()
+    for path in paths:
+        name = path.rstrip("/").rpartition("/")[-1]
+        match = regex.search(name)
+        if match is None or match.group("version") is None:
+            out.add(path)
+            continue
+        start, end = match.span("version")
+        kind = path.rstrip("/")[: -len(name)] + name[:start] + name[end:]
+        key = version_sort_key(match.group("version"))
+        if kind not in best or key > best[kind][0]:
+            best[kind] = (key, path)
+    return out | {path for _, path in best.values()}

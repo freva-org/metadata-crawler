@@ -49,7 +49,7 @@ from ..utils import (
 )
 from ..utils.cftime_utils import infer_cmor_like_time_frequency
 from .mixin import TemplateMixin
-from .storage_backend import Metadata, MetadataType
+from .storage_backend import Metadata, MetadataType, split_zarr_path
 
 DocT = TypeVar("DocT", tomlkit.TOMLDocument, Dict[str, Any])
 DATE_PART = r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2}(?:T[0-9]+)?)?)?"
@@ -199,9 +199,15 @@ class StatRule(BaseModel):
     stat: Literal["min", "max", "minmax", "range", "bbox", "timedelta"]
     var: Optional[str] = None  # for numeric stats on a single var
     coords: Optional[Union[List[str], str]] = None  # for time range, etc.
+    coord: Optional[str] = None  # alias of ``coords`` (as in the docs)
     lat: Optional[str] = None  # convenience keys for bbox
     lon: Optional[str] = None
     default: Any = None
+
+    def model_post_init(self, __context: Any = None) -> None:
+        """Accept ``coord`` as an alias of ``coords``."""
+        if self.coords is None and self.coord is not None:
+            self.coords = self.coord
 
 
 class ConfigMerger(Generic[DocT]):
@@ -324,6 +330,10 @@ class PathSpecs(BaseModel):
     dir_parts: Optional[List[str]] = None
     file_parts: Optional[List[str]] = None
     file_sep: str = "_"
+    # regex with a ``version`` group for versions in entry names instead of a
+    # version directory, e.g. ``-(?P<version>wp\d+)\.zarr$`` for ``x-wp2.zarr``:
+    # of entries that differ only in the version, the highest goes to latest
+    version_pattern: Optional[str] = None
 
     def _get_metadata_from_dir(self, data: Dict[str, Any], rel_path: Path) -> None:
         dir_parts = rel_path.parent.parts
@@ -379,8 +389,8 @@ class DataSpecs(BaseModel):
         self, dset: "xarray.Dataset", out: Dict[str, Any]
     ) -> None:
         for facet, attr in self.globals.items():
-            if attr == "__variable__":
-                out[facet] = list(getattr(dset, "data_vara", dset.variables))
+            if attr in ("__variable__", "__variables__"):
+                out[facet] = list(getattr(dset, "data_vars", dset.variables))
             else:
                 out[facet] = dset.attrs.get(attr)
 
@@ -391,7 +401,7 @@ class DataSpecs(BaseModel):
 
         def get_val(rule: VarAttrRule, vnames: Union[str, List[str]]) -> List[Any]:
             if isinstance(vnames, str):
-                vnames = [dv for dv in data_vars if fnmatch(dv, vnames)]
+                vnames = [dv for dv in map(str, data_vars) if fnmatch(dv, vnames)]
             attr_list: List[Any] = []
             for vname in vnames:
                 default = (rule.default or "").replace("__name__", vname) or vname
@@ -410,7 +420,12 @@ class DataSpecs(BaseModel):
             else:
                 out[facet] = vals
 
-    def _apply_stats_rules(self, dset: "xarray.Dataset", out: Dict[str, Any]) -> None:
+    def _apply_stats_rules(self, dset: Any, out: Dict[str, Any]) -> None:
+        """Apply the stats rules to an xarray dataset or an h5netcdf file."""
+        if self.stats and not isinstance(dset, xarray.Dataset):
+            # local netCDF files come as h5netcdf.File: view them as a (lazy) dataset
+            # so that coordinates exist and times are decoded (units, calendar)
+            dset = xarray.open_dataset(xarray.backends.H5NetCDFStore(dset))
         for facet, rule in self.stats.items():
             coords: Optional[List[str]] = None
             if rule.coords:
@@ -701,9 +716,16 @@ class DRSConfig(BaseModel, TemplateMixin):
         root_path = strip_protocol(
             self.datasets[standard].backend.path(self.datasets[standard].root_path)
         )
+        store = split_zarr_path(path)
+        group = ""
+        if store:  # path specs describe the store; the group is extra
+            path, group = store
         _path = strip_protocol(self.datasets[standard].backend.path(path))
         rel_path = _path.with_suffix("").relative_to(root_path)
-        return self.dialect[drs_type].path_specs.get_metadata_from_path(rel_path)
+        data = self.dialect[drs_type].path_specs.get_metadata_from_path(rel_path)
+        if group:
+            data.setdefault("zarr_group", group)
+        return data
 
     @classmethod
     def load(
@@ -805,7 +827,9 @@ class DRSConfig(BaseModel, TemplateMixin):
         mget = inp.metadata.get
         defs_get = defs.get
         path = inp.path
-        fmt = path.rsplit(".", 1)[1] if "." in path else ""
+        store = split_zarr_path(path)
+        name = store[0] if store else path
+        fmt = name.rsplit(".", 1)[1] if "." in name else ""
 
         precomputed: Dict[str, Any] = {
             "path": path,

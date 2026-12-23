@@ -1,6 +1,7 @@
 """Test crawling s3 stores."""
 
 from pathlib import Path
+import json
 from typing import Any, Dict, List, Mapping, Tuple, cast
 
 import fsspec
@@ -33,9 +34,22 @@ class FakeS3Client:
     :class:`~metadata_crawler.backends.s3.S3Path` is dropped again.
     """
 
-    def __init__(self, keys: Mapping[str, int]) -> None:
+    def __init__(
+        self, keys: Mapping[str, int], contents: Mapping[str, bytes] | None = None
+    ) -> None:
         self.keys = dict(keys)
+        self.contents = dict(contents or {})
+        self.keys.update({k: len(v) for k, v in self.contents.items()})
         self.lsdir_calls: List[str] = []
+        self.cat_calls: List[str] = []
+
+    async def _cat_file(self, path: str, **_: Any) -> bytes:
+        self.cat_calls.append(path)
+        bucket, key = self._split(path)
+        try:
+            return self.contents[f"{bucket}/{key}"]
+        except KeyError:
+            raise FileNotFoundError(path) from None
 
     @staticmethod
     def _split(path: str) -> Tuple[str, str]:
@@ -555,3 +569,133 @@ class TestAccessUri:
     async def test_no_duplicate_slashes(self, store: S3Path) -> None:
         found = await collect(store, "reanalysis/healpix/era5land")
         assert all("//" not in path.partition("://")[-1] for path in found)
+
+
+def _v3(node_type: str, children: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    """Minimal zarr v3 node metadata, optionally with consolidated children."""
+    node: Dict[str, Any] = {"zarr_format": 3, "node_type": node_type}
+    if children is not None:
+        node["consolidated_metadata"] = {"kind": "inline", "metadata": children}
+    return node
+
+
+def _json(obj: Dict[str, Any]) -> bytes:
+    return json.dumps(obj).encode()
+
+
+TREE = "obs/gridded/cmorph.zarr"
+TREE_GROUPS = ["30min/level_00", "30min/level_01", "day/level_00"]
+
+
+def _tree_bucket(consolidated: str) -> Tuple[Dict[str, int], Dict[str, bytes]]:
+    """A datatree store: arrays only in the level groups, chunks everywhere."""
+    keys: Dict[str, int] = {}
+    contents: Dict[str, bytes] = {}
+    arrays = [f"{g}/{v}" for g in TREE_GROUPS for v in ("pr", "time", "cell")]
+    for array in arrays:
+        for chunk in range(8):
+            keys[f"{TREE}/{array}/c/0/{chunk}"] = 1024
+    if consolidated == "v3-flat":
+        children = {g: _v3("group") for g in ("30min", "day", *TREE_GROUPS)}
+        children.update({a: _v3("array") for a in arrays})
+        contents[f"{TREE}/zarr.json"] = _json(_v3("group", children))
+    elif consolidated == "v3-nested":
+        nested = {
+            freq: _v3(
+                "group",
+                {
+                    g.partition("/")[2] + "/" + v: _v3("array")
+                    for g in TREE_GROUPS
+                    if g.startswith(freq + "/")
+                    for v in ("pr", "time")
+                },
+            )
+            for freq in ("30min", "day")
+        }
+        contents[f"{TREE}/zarr.json"] = _json(_v3("group", nested))
+    elif consolidated == "v3-none":
+        for group in ("", "30min", "day", *TREE_GROUPS):
+            contents[f"{TREE}/{group}/zarr.json".replace("//", "/")] = _json(
+                _v3("group")
+            )
+        for array in arrays:
+            contents[f"{TREE}/{array}/zarr.json"] = _json(_v3("array"))
+    elif consolidated == "v2":
+        meta: Dict[str, Any] = {".zgroup": {"zarr_format": 2}}
+        for array in arrays:
+            meta[f"{array}/.zarray"] = {"zarr_format": 2}
+        contents[f"{TREE}/.zmetadata"] = _json({"metadata": meta})
+    return keys, contents
+
+
+def _tree_store(consolidated: str) -> Tuple[S3Path, FakeS3Client]:
+    keys, contents = _tree_bucket(consolidated)
+    client = FakeS3Client(keys, contents)
+    path = S3Path()
+    path._client = client  # type: ignore[assignment]
+    return path, client
+
+
+class TestZarrTree:
+    """A zarr datatree yields one dataset per group that holds arrays."""
+
+    expected = sorted(f"s3://{TREE}/{g}" for g in TREE_GROUPS)
+
+    @pytest.mark.parametrize("consolidated", ["v3-flat", "v3-nested", "v2"])
+    async def test_groups_from_consolidated_metadata(self, consolidated: str) -> None:
+        store, client = _tree_store(consolidated)
+        assert await collect(store, TREE) == self.expected
+        assert client.lsdir_calls == []  # one metadata read, no listing
+
+    async def test_groups_without_consolidated_metadata(self) -> None:
+        store, client = _tree_store("v3-none")
+        assert await collect(store, TREE) == self.expected
+        # groups are listed, the inside of arrays (the chunks) never
+        assert not any(call.endswith(("/pr", "/time", "/cell")) for call in client.lsdir_calls)
+
+    async def test_walk_from_a_parent_directory(self) -> None:
+        store, client = _tree_store("v3-flat")
+        assert await collect(store, "obs") == self.expected
+        assert not any(".zarr" in call for call in client.lsdir_calls)
+
+    async def test_glob_pattern_applies_to_the_store(self) -> None:
+        store, _ = _tree_store("v3-flat")
+        assert await collect(store, "obs", "*.zarr") == self.expected
+        assert await collect(store, "obs", "*.nc") == []
+
+    @pytest.mark.parametrize("consolidated", ["v3-flat", "v3-none", "v2"])
+    async def test_search_path_inside_the_store(self, consolidated: str) -> None:
+        store, _ = _tree_store(consolidated)
+        assert await collect(store, f"{TREE}/30min") == [
+            f"s3://{TREE}/30min/level_00",
+            f"s3://{TREE}/30min/level_01",
+        ]
+        assert await collect(store, f"s3://{TREE}/day/level_00/") == [
+            f"s3://{TREE}/day/level_00"
+        ]
+
+    async def test_flat_store_is_yielded_as_before(self) -> None:
+        flat = "obs/flat.zarr"
+        contents = {
+            f"{flat}/zarr.json": _json(
+                _v3("group", {"pr": _v3("array"), "time": _v3("array")})
+            )
+        }
+        client = FakeS3Client({f"{flat}/pr/c/0": 10}, contents)
+        store = S3Path()
+        store._client = client  # type: ignore[assignment]
+        assert await collect(store, flat) == [f"s3://{flat}"]
+        assert await collect(store, "obs") == [f"s3://{flat}"]
+
+    async def test_unreadable_metadata_yields_the_store(self) -> None:
+        """No zarr metadata at all: keep the store as one entry (old behaviour)."""
+        store, _ = _tree_store("missing")
+        assert await collect(store, TREE) == [f"s3://{TREE}"]
+
+    async def test_endpoint_uris(self) -> None:
+        keys, contents = _tree_bucket("v3-flat")
+        store = S3Path(endpoint_url="https://s3.example.org")
+        store._client = FakeS3Client(keys, contents)  # type: ignore[assignment]
+        found = await collect(store, TREE)
+        assert found == sorted(f"https://s3.example.org/{TREE}/{g}" for g in TREE_GROUPS)
+        assert store.uri(found[0]) == f"s3://{TREE}/30min/level_00"
