@@ -330,6 +330,10 @@ class PathSpecs(BaseModel):
     dir_parts: Optional[List[str]] = None
     file_parts: Optional[List[str]] = None
     file_sep: str = "_"
+    # regex with a ``version`` group for versions in entry names instead of a
+    # version directory, e.g. ``-(?P<version>wp\d+)\.zarr$`` for ``x-wp2.zarr``:
+    # of entries that differ only in the version, the highest goes to latest
+    version_pattern: Optional[str] = None
 
     def _get_metadata_from_dir(self, data: Dict[str, Any], rel_path: Path) -> None:
         dir_parts = rel_path.parent.parts

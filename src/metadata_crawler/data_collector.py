@@ -29,7 +29,9 @@ from .utils import (
     Counter,
     MetadataCrawlerException,
     create_async_iterator,
+    latest_by_version,
     print_performance,
+    version_sort_key,
 )
 
 ScanItem = Tuple[str, str, bool, bool]
@@ -150,7 +152,12 @@ class DataCollector:
         sub_dirs = []
         async for _dir in _sub_dirs:
             sub_dirs.append(_dir)
-        sub_dirs.sort(reverse=True)
+        sub_dirs.sort(key=version_sort_key, reverse=True)
+        standard = self.config.datasets[drs_type].drs_format
+        version_pattern = self.config.dialect[standard].path_specs.version_pattern
+        latest = (
+            latest_by_version(sub_dirs, version_pattern) if version_pattern else None
+        )
         for _dir in sub_dirs:
             async for _inp in self.config.datasets[drs_type].backend.rglob(
                 _dir, self.config.datasets[drs_type].glob_pattern
@@ -158,7 +165,11 @@ class DataCollector:
                 if self._test_env():
                     return
                 await self.ingest_queue.put(_inp, drs_type, name=self.index_name.all)
-                if rank == 0 or is_versioned is False:
+                if latest is not None:
+                    is_latest = _dir in latest
+                else:
+                    is_latest = rank == 0 or is_versioned is False
+                if is_latest:
                     await self.ingest_queue.put(
                         _inp, drs_type, name=self.index_name.latest
                     )

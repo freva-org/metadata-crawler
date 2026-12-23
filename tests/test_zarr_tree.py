@@ -97,3 +97,77 @@ def test_range_stat_accepts_coord_and_coords(key: str) -> None:
     out = specs.extract_from_data(_level(12))
     assert out["time"][0] == np.datetime64("1970-01-01T00")
     assert out["time"][1] == np.datetime64("1970-01-01T02")
+
+
+def test_version_sort_key() -> None:
+    from metadata_crawler.utils import version_sort_key
+
+    names = ["x-wp10", "x-wp9", "x-wp1", "v20200101", "v20191231"]
+    assert sorted(names, key=version_sort_key) == [
+        "v20191231",
+        "v20200101",
+        "x-wp1",
+        "x-wp9",
+        "x-wp10",
+    ]
+
+
+def test_latest_by_version() -> None:
+    from metadata_crawler.utils import latest_by_version
+
+    pattern = r"-(?P<version>wp\d+)\.zarr$"
+    paths = [
+        "/d/a-v1-wp1.zarr",
+        "/d/a-v1-wp2.zarr",
+        "/d/a-v1-wp10.zarr",
+        "/d/a-v2-wp1.zarr",
+        "/d/other.zarr",
+    ]
+    assert latest_by_version(paths, pattern) == {
+        "/d/a-v1-wp10.zarr",
+        "/d/a-v2-wp1.zarr",
+        "/d/other.zarr",
+    }
+
+
+def test_crawl_latest_by_version_in_name(tmp_path: Path) -> None:
+    """Of stores that differ only in the -wpN suffix, only the highest is latest."""
+    import gzip
+    import json
+
+    from metadata_crawler import add
+
+    root = tmp_path / "data" / "ceres"
+    for version in ("wp1", "wp2", "wp10"):
+        ds = _level(12)
+        ds.attrs.update(version=version)
+        xr.DataTree.from_dict({"/": xr.Dataset(), "/1hr/level_00": ds}).to_zarr(
+            root / f"ceres-ed4b-{version}.zarr", zarr_format=3
+        )
+    config = {
+        "ceres": {
+            "root_path": str(root),
+            "drs_format": "versioned",
+            "fs_type": "posix",
+        },
+        "drs_settings": {
+            "dialect": {
+                "versioned": {
+                    "sources": ["data"],
+                    "path_specs": {"version_pattern": r"-(?P<version>wp\d+)\.zarr$"},
+                    "data_specs": {
+                        "globals": {"project": "project", "version": "version"},
+                        "var_attrs": {},
+                    },
+                }
+            }
+        },
+    }
+    cat = tmp_path / "cat.yaml"
+    add(config, store=cat, catalogue_backend="jsonlines", data_set=["ceres"])
+    rows = {
+        name: [json.loads(line) for line in gzip.open(f"{cat}-{name}.json.gz")]
+        for name in ("latest", "files")
+    }
+    assert sorted(r["version"] for r in rows["files"]) == ["wp1", "wp10", "wp2"]
+    assert [r["version"] for r in rows["latest"]] == ["wp10"]
