@@ -416,7 +416,12 @@ class DataSpecs(BaseModel):
             else:
                 out[facet] = vals
 
-    def _apply_stats_rules(self, dset: "xarray.Dataset", out: Dict[str, Any]) -> None:
+    def _apply_stats_rules(self, dset: Any, out: Dict[str, Any]) -> None:
+        """Apply the stats rules to an xarray dataset or an h5netcdf file."""
+        if self.stats and not isinstance(dset, xarray.Dataset):
+            # local netCDF files come as h5netcdf.File: view them as a (lazy) dataset
+            # so that coordinates exist and times are decoded (units, calendar)
+            dset = xarray.open_dataset(xarray.backends.H5NetCDFStore(dset))
         for facet, rule in self.stats.items():
             coords: Optional[List[str]] = None
             if rule.coords:
