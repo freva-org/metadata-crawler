@@ -384,6 +384,15 @@ class DataSpecs(BaseModel):
     var_attrs: Dict[str, VarAttrRule] = Field(default_factory=dict)
     stats: Dict[str, StatRule] = Field(default_factory=dict)
     read_kws: Dict[str, Any] = Field(default_factory=dict)
+    zarr_fast_path: bool = True
+    """Open zarr datasets from the consolidated metadata of their store."""
+
+    @property
+    def open_kws(self) -> Dict[str, Any]:
+        """Keyword arguments for ``backend.open_dataset``/``read_attr``."""
+        if self.zarr_fast_path:
+            return self.read_kws
+        return {**self.read_kws, "zarr_fast_path": False}
 
     def _set_global_attributes(
         self, dset: "xarray.Dataset", out: Dict[str, Any]
@@ -698,7 +707,7 @@ class DRSConfig(BaseModel, TemplateMixin):
                         self.render_templates(rule.attribute, data),
                         rule.standard or drs_type,
                         *args,
-                        **self.dialect[standard].data_specs.read_kws,
+                        **self.dialect[standard].data_specs.open_kws,
                     )
                 case "call":
                     _call = textwrap.dedent(rule.call or "").strip()
@@ -800,7 +809,7 @@ class DRSConfig(BaseModel, TemplateMixin):
                 case MetadataSource.data:
                     with catch_warnings(action="ignore", category=RuntimeWarning):
                         with self.datasets[standard].backend.open_dataset(
-                            inp.path, **self.dialect[standard].data_specs.read_kws
+                            inp.path, **self.dialect[standard].data_specs.open_kws
                         ) as ds:
                             inp.metadata.update(
                                 self.dialect[standard].data_specs.extract_from_data(ds)

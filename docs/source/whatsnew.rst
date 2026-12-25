@@ -3,6 +3,13 @@ What's new
 
 This document highlights major changes and additions across releases.
 
+Unreleased
+----------
+* Zarr stores with consolidated metadata are opened from that metadata,
+  read once per worker and store, instead of with ``xarray.open_zarr`` for
+  every group. Only the arrays a rule needs (e.g. ``time``) are read. Turn it
+  off with ``data_specs.zarr_fast_path = false``.
+
 v2610.0.0
 ---------
 * Named connections: describe metadata stores once in

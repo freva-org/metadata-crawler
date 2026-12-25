@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 
 from ..logger import logger
 from .mixin import LookupMixin, PathMixin, TemplateMixin
+from .zarr_fast import open_consolidated
 
 _ZARR_STORE = re.compile(r"\.zarr?(?=/|$)", re.IGNORECASE)
 
@@ -323,8 +324,48 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
         for group in groups:
             yield f"{store}/{group}" if group else store
 
+    def _open_zarr_consolidated(
+        self, fs: Any, path: str, **read_kws: Any
+    ) -> Optional[xr.Dataset]:
+        """Open a zarr group from the consolidated metadata of its store.
+
+        The fast path for zarr datasets: the root metadata of the store is
+        read once per process and the dataset is built from it (see
+        :func:`metadata_crawler.api.zarr_fast.open_consolidated`). No array
+        is read when the dataset is opened; only the arrays whose values are
+        used (e.g. ``time`` for a time range) are read, when they are used.
+
+        Parameters
+        ^^^^^^^^^^
+        fs:
+            The file system, from :meth:`get_fs_and_path`.
+        path:
+            Path of a zarr store or of a group inside a store, from
+            :meth:`get_fs_and_path`.
+        **read_kws:
+            Keyword arguments passed to :func:`xarray.open_dataset`.
+
+        Returns
+        ^^^^^^^
+        xarray.Dataset or None:
+            The lazy dataset, or None if the path is not a zarr path, the
+            store has no consolidated metadata or anything fails.
+        """
+        split = split_zarr_path(self.uri(path))
+        if split is None:
+            return None
+        store_uri, group = split
+        try:
+            dset = open_consolidated(store_uri, group, fs, **read_kws)
+            if dset is None:
+                logger.debug("No consolidated metadata for %s", path)
+            return dset
+        except Exception as error:
+            logger.debug("Zarr fast path failed for %s: %s", path, error)
+            return None
+
     def open_dataset(
-        self, path: str, **read_kws: Any
+        self, path: str, *, zarr_fast_path: bool = True, **read_kws: Any
     ) -> Union[xr.Dataset, h5netcdf.core.File]:
         """Open a dataset with xarray.
 
@@ -332,6 +373,9 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
         ^^^^^^^^^^
         path:
             Path to the object store / file name
+        zarr_fast_path:
+            Open zarr datasets from the consolidated metadata of their store
+            (see :meth:`_open_zarr_consolidated`), if there is any.
         **read_kws:
             Keyword arguments passed to open the datasets.
 
@@ -365,6 +409,10 @@ class PathTemplate(abc.ABC, PathMixin, TemplateMixin, LookupMixin, metaclass=Bas
         engine = read_kws.get("engine", _get_engine(path) or None)
 
         if engine == "zarr":
+            if zarr_fast_path:
+                fast = self._open_zarr_consolidated(fs, path, **kwargs)
+                if fast is not None:
+                    return fast
             dset: xr.Dataset = xr.open_zarr(fs.get_mapper(self.uri(path)), **kwargs)
             return dset
         if fs.protocol[0] == "file" and engine == "h5netcdf":
