@@ -3,12 +3,25 @@ What's new
 
 This document highlights major changes and additions across releases.
 
-Unreleased
-----------
+v2612.0.0
+---------
+* Zarr datatrees (e.g. HEALPix pyramids ``x.zarr/<freq>/level_XX``): every
+  group that holds arrays becomes an entry of its own. Before, only the root
+  of a store was looked at. Flat stores are indexed as before.
+* New ``path_specs.version_pattern``: take the version from the name of an
+  entry (``ceres-ed4b-wp1.zarr``) instead of a directory level. The highest
+  version goes to ``latest``, all of them to ``files``.
+* Versions are compared by number: ``v10`` is newer than ``v9``. This also
+  holds for version directories.
 * Zarr stores with consolidated metadata are opened from that metadata,
   read once per worker and store, instead of with ``xarray.open_zarr`` for
   every group. Only the arrays a rule needs (e.g. ``time``) are read. Turn it
   off with ``data_specs.zarr_fast_path = false``.
+* Fix ``coord`` in ``data_specs.stats`` rules being ignored, which gave the
+  default time range (years 1 to 9999). It is an alias of ``coords`` now.
+* Fix ``__variables__`` in ``data_specs.globals`` returning nothing, and
+  ``__variable__`` returning coordinates, too.
+* Fix stats rules failing on local netCDF files.
 
 v2610.0.0
 ---------
