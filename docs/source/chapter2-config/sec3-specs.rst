@@ -122,3 +122,40 @@ are efficient.
 
 * ``read_kws`` - Keyword arguments that are passed to ``xarray`` to open datasets.
   Such as ``engine=netcdf``.
+* ``zarr_fast_path`` - Open zarr datasets from the consolidated metadata of
+  their store (default: ``true``). See below.
+
+Zarr stores with consolidated metadata
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A zarr datatree has one catalogue entry per group that holds arrays (for
+example ``store.zarr/1hr/mean/level_08``). If the store has consolidated
+metadata (zarr v3: ``consolidated_metadata`` in the root ``zarr.json``, zarr
+v2: ``.zmetadata``), the crawler reads it once per worker process and store
+and builds each group's dataset from it. Attributes, variables and
+dimensions come from the metadata. Only the arrays whose values a rule uses
+are read, for example ``time`` for a ``range`` or ``timedelta`` stat. Times
+are decoded as ``xarray`` does (units, calendar). This works with every
+storage backend and needs no change to the config.
+
+Without consolidated metadata, or if anything goes wrong, the store is opened
+with ``xarray.open_zarr`` as before (logged at debug level). To always use
+``xarray.open_zarr``, turn the fast path off:
+
+.. admonition:: TOML CONFIG
+
+  .. code-block:: toml
+
+     [drs_settings.dialect.cmip6.data_specs]
+     zarr_fast_path = false
+
+Limits:
+
+* The datasets have no indexes (no ``pandas`` index for dimension
+  coordinates). Rules that only read attributes and values, such as all
+  built-in rules, are not affected.
+* Metadata written to a store after a worker read it is not seen by that
+  worker.
+* ``read_kws`` that only ``xarray.open_zarr`` knows (e.g. ``consolidated``)
+  make the crawler use ``xarray.open_zarr``.
+* The order of the data variables is the order in the metadata.
